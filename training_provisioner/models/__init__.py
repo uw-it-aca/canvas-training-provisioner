@@ -49,6 +49,17 @@ class ImportManager(models.Manager):
             canvas_id__isnull=False,
             post_status=200)
 
+    def find_unreconciled_course_errors(self):
+        # Course imports Canvas finished with messages, whose failed
+        # enrollment rows have not yet been reviewed for retry.
+        return super(ImportManager, self).get_queryset().filter(
+            csv_type='course',
+            canvas_id__isnull=False,
+            post_status=200,
+            canvas_state='imported_with_messages',
+            canvas_progress=100,
+            errors_reconciled_date__isnull=True).order_by('added_date', 'pk')
+
     def find_unposted(self):
         # Imports that attempted a SIS post (post_status was set by
         # import_csv) but never got a canvas_id back, eg. due to a
@@ -85,6 +96,7 @@ class Import(models.Model):
     canvas_progress = models.SmallIntegerField(default=0)
     canvas_warnings = models.TextField(null=True)
     canvas_errors = models.TextField(null=True)
+    errors_reconciled_date = models.DateTimeField(null=True)
 
     objects = ImportManager()
 
@@ -145,6 +157,9 @@ class Import(models.Model):
             return
 
         if self.is_cleanly_imported():
+            self.dependent_model(
+                'training_provisioner.models.enrollment.Enrollment'
+            ).objects.clear_import_error_tracking(self)
             self.delete()
         else:
             self.save()
