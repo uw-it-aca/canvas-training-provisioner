@@ -13,18 +13,19 @@ def get_csv_row(row_info):
     """
     Parse the Ruby-hash style `row_info` string of a Canvas SIS import error
     into a dict.
-    
-    An error row from the API looks like this:
 
-    ```
-    {
-    "sis_import_id": 123,
-    "file": "enrollments.csv",
-    "message": "User not found for enrollment (User ID: , Course ID: AY2026-2027-101-BLUEPRINT_216-013, Section ID: )",
-    "row_info": "[{course_id: \"AY2026-2027-101-BLUEPRINT_216-013\", section_id: nil, user_id: nil, user_integration_id: \"2601234\", role: \"student\", status: \"active\", associated_user_id: nil, temporary_enrollment_source_user_id: nil, root_account_id: \"uw.test.instructure.com\", role_id: nil, limit_section_privileges: nil, notify: nil, start_date: nil, end_date: nil}]",
-    "row": 101
-    }
-    ```
+    An error from the API looks like this (message and row_info shortened):
+
+        {
+          "sis_import_id": 123,
+          "file": "enrollments.csv",
+          "message": "User not found for enrollment (User ID: , ...)",
+          "row_info": "[{course_id: \\"AY2026-2027-101-BLUEPRINT_216-013\\",
+              section_id: nil, user_id: nil,
+              user_integration_id: \\"2601234\\", role: \\"student\\",
+              status: \\"active\\", ...}]",
+          "row": 101
+        }
 
     Returns None if it cannot be parsed; never raises.
     """
