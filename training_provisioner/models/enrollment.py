@@ -1,6 +1,7 @@
 # Copyright 2026 UW-IT, University of Washington
 # SPDX-License-Identifier: Apache-2.0
 
+from django.conf import settings
 from django.db import models
 from django.db.models import F
 from training_provisioner.models import ImportResource
@@ -10,7 +11,8 @@ from training_provisioner.models.training_course import TrainingCourse
 from training_provisioner.exceptions import (
     MissingCourseException, MissingSectionException, EnrollmentCourseMismatch,
     DataAccessException)
-from django.utils.timezone import localtime
+from django.utils.timezone import localtime, now
+from datetime import timedelta
 import re
 import logging
 import json
@@ -97,6 +99,7 @@ class EnrollmentManager(models.Manager):
                     continue
                 enrollment.deleted_date = now
                 enrollment.priority = ImportResource.PRIORITY_DEFAULT
+                enrollment.clear_import_error_tracking()
                 enrollment.save()
 
                 # Create history event for deletion
@@ -354,6 +357,7 @@ class EnrollmentManager(models.Manager):
                 # course. Reactivate it as a reenrollment
                 enrollment.deleted_date = None
                 enrollment.priority = ImportResource.PRIORITY_DEFAULT
+                enrollment.clear_import_error_tracking()
 
                 # Merge new eligible terms with existing ones
                 enrollment.merge_eligible_terms(eligible_terms)
@@ -396,6 +400,7 @@ class EnrollmentManager(models.Manager):
                 # deactivate old enrollment
                 enrollment.deleted_date = localtime()
                 enrollment.priority = ImportResource.PRIORITY_DEFAULT
+                enrollment.clear_import_error_tracking()
                 enrollment.save()
 
                 # Create history event for deletion due to section change
@@ -408,6 +413,7 @@ class EnrollmentManager(models.Manager):
                     integration_id=studentno, course=course, section=section)
                 enrollment.deleted_date = None
                 enrollment.priority = ImportResource.PRIORITY_DEFAULT
+                enrollment.clear_import_error_tracking()
                 # Merge eligible terms with existing enrollment
                 enrollment.merge_eligible_terms(eligible_terms)
                 enrollment.save()
@@ -482,6 +488,17 @@ class EnrollmentManager(models.Manager):
         return super(EnrollmentManager, self).get_queryset().filter(
             queue_id=queue_id)
 
+    def clear_import_error_tracking(self, sis_import):
+        # Everything queued in a clean import was accepted by Canvas
+        self.queued(sis_import.pk).filter(
+            import_error_first_date__isnull=False
+        ).update(
+            import_error_first_date=None,
+            import_error_last_date=None,
+            import_error_canvas_id=None,
+            import_last_retry_date=None,
+            import_retry_count=0)
+
     def dequeue(self, sis_import):
         if sis_import.is_imported():
             # Decrement the priority
@@ -509,11 +526,75 @@ class Enrollment(ImportResource):
         choices=ImportResource.PRIORITY_CHOICES)
     queue_id = models.CharField(max_length=30, null=True)
 
+    # Import error retry tracking, see reload_enrollment_errors
+    import_error_first_date = models.DateTimeField(null=True, blank=True)
+    import_error_last_date = models.DateTimeField(null=True, blank=True)
+    import_error_canvas_id = models.CharField(
+        max_length=30, null=True, blank=True)
+    import_last_retry_date = models.DateTimeField(null=True, blank=True)
+    import_retry_count = models.PositiveSmallIntegerField(default=0)
+
     objects = EnrollmentManager()
+
+    IMPORT_STATUS_OK = 'ok'
+    IMPORT_STATUS_RETRYING = 'retrying'
+    IMPORT_STATUS_SLOW_RETRY = 'slow retry'
+    IMPORT_STATUS_ABANDONED = 'abandoned'
 
     @property
     def is_active(self):
         return self.deleted_date is None
+
+    @staticmethod
+    def import_retry_window():
+        return timedelta(days=getattr(
+            settings, 'TRAINING_IMPORT_ENROLLMENT_RETRY_DAYS', 7))
+
+    @staticmethod
+    def import_slow_retry_interval():
+        return timedelta(days=getattr(
+            settings, 'TRAINING_IMPORT_ENROLLMENT_SLOW_RETRY_DAYS', 7))
+
+    @property
+    def import_status(self):
+        """
+        Derived retry state: ok, retrying (within the window), slow retry
+        (active, past the window) or abandoned (inactive, past the window).
+        """
+        if (self.import_error_first_date is None or
+                self.import_error_last_date is None):
+            return self.IMPORT_STATUS_OK
+
+        elapsed = self.import_error_last_date - self.import_error_first_date
+        if elapsed < self.import_retry_window():
+            return self.IMPORT_STATUS_RETRYING
+
+        return (self.IMPORT_STATUS_SLOW_RETRY if self.is_active
+                else self.IMPORT_STATUS_ABANDONED)
+
+    def clear_import_error_tracking(self):
+        self.import_error_first_date = None
+        self.import_error_last_date = None
+        self.import_error_canvas_id = None
+        self.import_last_retry_date = None
+        self.import_retry_count = 0
+
+    def requeue_for_import(self, retried_date=None):
+        """
+        Reset to an unprovisioned state so the next course import re-sends
+        this enrollment, and bump the course so it is picked up.
+        """
+        self.provisioned_date = None
+        self.priority = ImportResource.PRIORITY_DEFAULT
+        self.queue_id = None
+        self.import_last_retry_date = retried_date or now()
+        self.import_retry_count += 1
+        self.save()
+
+        course = self.course
+        if course.priority == Course.PRIORITY_NONE:
+            course.priority = Course.PRIORITY_DEFAULT
+            course.save()
 
     def merge_eligible_terms(self, new_terms):
         """
